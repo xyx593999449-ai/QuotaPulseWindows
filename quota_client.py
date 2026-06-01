@@ -128,6 +128,7 @@ class ConfigStore:
 
 class MiniMaxClient:
     endpoint = "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains"
+    credit_endpoint = "https://www.minimaxi.com/backend/account/token_plan_credit"
 
     def fetch(self, api_key: str, selected_model: str, history: List[HistoryPoint]) -> Snapshot:
         trimmed = api_key.strip()
@@ -155,20 +156,38 @@ class MiniMaxClient:
         if not target:
             raise RuntimeError("未找到选中模型数据")
 
-        interval_total = float(target.get("current_interval_total_count") or 1)
-        interval_remain = float(target.get("current_interval_usage_count") or 0)
-        interval_pct = clamp01(interval_remain / max(interval_total, 1))
-
-        weekly_total = float(target.get("current_weekly_total_count") or 1)
-        weekly_remain = float(target.get("current_weekly_usage_count") or 0)
-        weekly_pct = clamp01(weekly_remain / max(weekly_total, 1))
-
+        primary_metric = self._parse_window_quota(
+            title="5h 剩余",
+            total=target.get("current_interval_total_count"),
+            remaining=target.get("current_interval_usage_count"),
+            remaining_percent=target.get("current_interval_remaining_percent"),
+            reset_time_ms=target.get("end_time"),
+        )
+        secondary_metric = self._parse_window_quota(
+            title="本周剩余",
+            total=target.get("current_weekly_total_count"),
+            remaining=target.get("current_weekly_usage_count"),
+            remaining_percent=target.get("current_weekly_remaining_percent"),
+            reset_time_ms=target.get("weekly_end_time"),
+        )
+        interval_pct = primary_metric.percentage
         refresh_text = format_epoch_milliseconds(target.get("end_time"))
-        weekly_refresh_text = format_epoch_milliseconds(target.get("weekly_end_time"))
 
         model_details = [
-            ModelDetail(name=name, is_recommended=(name == selected_model))
-            for name in available_models
+            ModelDetail(
+                name=name,
+                percentage=self._parse_window_quota(
+                    title=name,
+                    total=item.get("current_interval_total_count"),
+                    remaining=item.get("current_interval_usage_count"),
+                    remaining_percent=item.get("current_interval_remaining_percent"),
+                    reset_time_ms=item.get("end_time"),
+                ).percentage,
+                reset_text=format_epoch_milliseconds(item.get("end_time")),
+                is_recommended=(name == selected_model),
+            )
+            for item in remains
+            if (name := item.get("model_name"))
         ]
 
         new_history = list(history)
@@ -177,31 +196,85 @@ class MiniMaxClient:
             new_history = new_history[-96:]
 
         chart_series = {"5h Summary": new_history}
+        ring_metrics = [primary_metric, secondary_metric]
+        credit_balance = self._fetch_credit_balance(trimmed)
+        if credit_balance is not None:
+            ring_metrics.append(
+                QuotaMetric(
+                    title="积分余额",
+                    percentage=1.0 if credit_balance > 0 else 0.0,
+                    detail_text=f"{format_compact_value(credit_balance)} 积分",
+                )
+            )
 
         return Snapshot(
             source_id="MiniMax",
             display_name="MiniMax",
-            primary_metric=QuotaMetric(
-                title="5h 剩余",
-                percentage=interval_pct,
-                detail_text=f"{int(interval_remain)} / {int(interval_total)}",
-                extra_info=f"{refresh_text} 刷新" if refresh_text != "--:--" else None,
-            ),
-            secondary_metric=QuotaMetric(
-                title="本周剩余",
-                percentage=weekly_pct,
-                detail_text=f"{int(weekly_remain)} / {int(weekly_total)}",
-                extra_info=f"{weekly_refresh_text} 刷新" if weekly_refresh_text != "--:--" else None,
-            ),
+            primary_metric=primary_metric,
+            secondary_metric=secondary_metric,
             summary_percentage=interval_pct,
             refresh_text=refresh_text,
             source_kind_label="API",
-            ring_metrics=[],
+            ring_metrics=ring_metrics,
             model_details=model_details,
             history_series=chart_series,
             available_categories=["5h Summary"],
             updated_at=datetime.now(),
         )
+
+    def _parse_window_quota(
+        self,
+        title: str,
+        total: Any,
+        remaining: Any,
+        remaining_percent: Any,
+        reset_time_ms: Any,
+    ) -> QuotaMetric:
+        reset_text = format_epoch_milliseconds(reset_time_ms)
+        extra_info = f"{reset_text} 刷新" if reset_text != "--:--" else None
+        total_count = safe_float(total)
+
+        if total_count > 0:
+            remaining_count = max(0.0, min(safe_float(remaining), total_count))
+            percentage = clamp01(remaining_count / total_count)
+            return QuotaMetric(
+                title=title,
+                percentage=percentage,
+                detail_text=f"{int(remaining_count)} / {int(total_count)}",
+                extra_info=extra_info,
+            )
+
+        if remaining_percent is not None:
+            percentage_value = safe_float(remaining_percent)
+            percentage = clamp01(percentage_value / 100)
+            return QuotaMetric(
+                title=title,
+                percentage=percentage,
+                detail_text=f"剩余 {int(round(percentage_value))}%",
+                extra_info=extra_info,
+            )
+
+        return QuotaMetric(title=title, percentage=0.0, detail_text="--", extra_info=extra_info)
+
+    def _fetch_credit_balance(self, api_key: str) -> Optional[float]:
+        request = urllib.request.Request(self.credit_endpoint)
+        request.add_header("Authorization", f"Bearer {api_key}")
+        request.add_header("Content-Type", "application/json")
+        try:
+            payload = self._request_json(request)
+        except Exception:
+            return None
+
+        base_resp = payload.get("base_resp") or {}
+        if base_resp.get("status_code") not in (None, 0):
+            return None
+
+        breakdown = payload.get("balance_breakdown") or {}
+        if breakdown.get("total_balance") is not None:
+            return safe_float(breakdown.get("total_balance"))
+        if payload.get("remaining_credits") is not None:
+            return safe_float(payload.get("remaining_credits"))
+        return None
 
     def _request_json(self, request: urllib.request.Request) -> Dict[str, Any]:
         try:
@@ -576,6 +649,13 @@ def error_snapshot(source_id: str, display_name: str, message: str) -> Snapshot:
 
 def clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
+
+
+def safe_float(value: Any) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def normalize_percentage(raw: Any) -> float:

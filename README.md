@@ -97,6 +97,8 @@ build_windows.bat
 
 - `5h 剩余`
 - `本周剩余`
+- 百分比型额度窗口，兼容 `total_count = 0` 但 `remaining_percent` 有效的新版 MiniMax 返回
+- 积分余额，优先使用 `balance_breakdown.total_balance`
 - 刷新时间
 - 模型选择
 
